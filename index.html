@@ -692,6 +692,20 @@
               <option value="喫煙"></option>
             </datalist>
           </div>
+          <div>
+            <label for="wifiSelect">Wi-Fi</label>
+            <select id="wifiSelect">
+              <option value="any">指定なし</option>
+              <option value="required">ありのみ</option>
+            </select>
+          </div>
+          <div>
+            <label for="outletSelect">コンセント</label>
+            <select id="outletSelect">
+              <option value="any">指定なし</option>
+              <option value="required">ありのみ</option>
+            </select>
+          </div>
         </div>
         <div class="search-footer">
           <div class="hint">取得件数は自動で全件取得（APIの件数上限に従います）。</div>
@@ -812,6 +826,8 @@
         cityInput: document.getElementById("cityInput"),
         moodInput: document.getElementById("moodInput"),
         keywordInput: document.getElementById("keywordInput"),
+        wifiSelect: document.getElementById("wifiSelect"),
+        outletSelect: document.getElementById("outletSelect"),
         prefectureSuggestions: document.getElementById("prefectureSuggestions"),
         citySuggestions: document.getElementById("citySuggestions"),
         searchForm: document.getElementById("searchForm"),
@@ -1139,13 +1155,8 @@
           .filter(Boolean);
       }
 
-      function hashUnit(text) {
-        const src = String(text || "x");
-        let hash = 0;
-        for (let i = 0; i < src.length; i += 1) {
-          hash = (hash * 31 + src.charCodeAt(i)) >>> 0;
-        }
-        return (hash % 1000) / 1000;
+      function clamp(value, min, max) {
+        return Math.min(max, Math.max(min, value));
       }
 
       function moodKeywordMap(moodText) {
@@ -1170,120 +1181,222 @@
         return toSearchTokens(moodText);
       }
 
+      function countTokenHits(text, tokens) {
+        if (!tokens || tokens.length === 0) {
+          return 0;
+        }
+        let hits = 0;
+        tokens.forEach((token) => {
+          if (token && text.includes(normalizeLower(token))) {
+            hits += 1;
+          }
+        });
+        return hits;
+      }
+
+      function wifiAvailability(shop) {
+        const wifiText = normalizeLower(shop && shop.wifi).replace(/\s+/g, "");
+        if (!wifiText) {
+          return "unknown";
+        }
+        if (wifiText.includes("あり") || wifiText.includes("有")) {
+          return "yes";
+        }
+        if (wifiText.includes("なし") || wifiText.includes("無")) {
+          return "no";
+        }
+        return "unknown";
+      }
+
+      function outletAvailability(shop) {
+        const text = normalizeLower([
+          shop && shop.name,
+          shop && shop.catch,
+          shop && shop.access,
+          shop && shop.open,
+          shop && shop.other_memo,
+          shop && shop.shop_detail_memo
+        ].join(" "));
+
+        if (!text) {
+          return "unknown";
+        }
+
+        const hasPositive = /(電源あり|電源有|コンセントあり|コンセント有|充電可|電源席|コンセント席|電源完備|電源利用可|pc作業|パソコン作業|ノマド)/.test(text);
+        const hasNegative = /(電源なし|電源無|コンセントなし|コンセント無|充電不可|電源はありません|コンセントはありません)/.test(text);
+
+        if (hasPositive && !hasNegative) {
+          return "yes";
+        }
+        if (hasNegative && !hasPositive) {
+          return "no";
+        }
+        return "unknown";
+      }
+
+      function facilityStateLabel(state) {
+        if (state === "yes") {
+          return "あり";
+        }
+        if (state === "no") {
+          return "なし";
+        }
+        return "記載なし";
+      }
+
+      function deriveShopSignals(shop, moodWords, keywords) {
+        const searchableText = normalizeLower([
+          shop && shop.name,
+          shop && shop.catch,
+          shop && shop.address,
+          shop && shop.access,
+          shop && shop.open,
+          shop && shop.other_memo,
+          shop && shop.shop_detail_memo
+        ].join(" "));
+
+        const moodHitCount = countTokenHits(searchableText, moodWords);
+        const keywordHitCount = countTokenHits(searchableText, keywords);
+        const moodHitRate = moodWords.length > 0 ? moodHitCount / moodWords.length : 0;
+        const keywordHitRate = keywords.length > 0 ? keywordHitCount / keywords.length : 0;
+
+        const infoPieces = [
+          shop && shop.catch,
+          shop && shop.access,
+          shop && shop.open,
+          shop && shop.address,
+          shop && shop.wifi,
+          shop && shop.budget && shop.budget.name,
+          shop && shop.photo && shop.photo.pc && shop.photo.pc.l
+        ].filter((value) => Boolean(normalizeText(value))).length;
+
+        const genreName = normalizeLower(shop && shop.genre && shop.genre.name);
+        const walkMin = walkMinutesFromAccess(shop && shop.access);
+        const budgetAvg = parseBudgetAverage(shop);
+        const wifiState = wifiAvailability(shop);
+        const outletState = outletAvailability(shop);
+        const hasPhoto = Boolean(
+          (shop && shop.photo && shop.photo.pc && shop.photo.pc.l) ||
+          (shop && shop.photo && shop.photo.mobile && shop.photo.mobile.l)
+        );
+
+        return {
+          searchableText,
+          moodHitCount,
+          moodHitRate,
+          keywordHitCount,
+          keywordHitRate,
+          infoPieces,
+          genreName,
+          walkMin,
+          budgetAvg,
+          wifiState,
+          outletState,
+          hasPhoto,
+          isCafeGenre: genreName.includes("カフェ"),
+          isSweetsGenre: genreName.includes("スイーツ")
+        };
+      }
+
       function buildRankingEntries(shops, keywordText, moodText) {
         const keywords = toSearchTokens(keywordText);
         const moodWords = moodKeywordMap(moodText);
 
         return shops
           .map((shop, index) => {
-            let score = 8;
+            const signals = deriveShopSignals(shop, moodWords, keywords);
+            let score = 0;
             const reasons = [];
 
-            const genreName = normalizeLower(shop.genre && shop.genre.name);
-            if (genreName.includes("カフェ") || genreName.includes("スイーツ")) {
-              score += 20;
-              reasons.push("カフェ系ジャンル");
+            if (signals.isCafeGenre) {
+              score += 26;
+              reasons.push("カフェジャンル一致");
+            } else if (signals.isSweetsGenre) {
+              score += 16;
+              reasons.push("スイーツ要素あり");
+            } else {
+              score += 8;
             }
 
-            const searchableText = normalizeLower([
-              shop.name,
-              shop.catch,
-              shop.address,
-              shop.access,
-              shop.open
-            ].join(" "));
-
             if (keywords.length > 0) {
-              let hitCount = 0;
-              keywords.forEach((token) => {
-                if (searchableText.includes(normalizeLower(token))) {
-                  hitCount += 1;
-                }
-              });
-              const keywordScore = Math.round((hitCount / keywords.length) * 28);
-              score += keywordScore;
-              if (hitCount > 0) {
-                reasons.push("キーワード一致 " + hitCount + "/" + keywords.length);
+              score += signals.keywordHitRate * 22;
+              if (signals.keywordHitCount > 0) {
+                reasons.push("キーワード一致 " + signals.keywordHitCount + "/" + keywords.length);
+              }
+            } else {
+              score += 8;
+            }
+
+            if (moodWords.length > 0) {
+              score += signals.moodHitRate * 16;
+              if (signals.moodHitCount > 0) {
+                reasons.push("雰囲気一致 " + signals.moodHitCount + "/" + moodWords.length);
               }
             } else {
               score += 6;
             }
 
-            if (moodWords.length > 0) {
-              let moodHit = 0;
-              moodWords.forEach((word) => {
-                if (searchableText.includes(normalizeLower(word))) {
-                  moodHit += 1;
-                }
-              });
-              const moodScore = Math.round((moodHit / moodWords.length) * 24);
-              score += moodScore;
-              if (moodHit > 0) {
-                reasons.push("雰囲気一致 " + moodHit + "/" + moodWords.length);
-              }
-            }
-
-            const hasPhoto = Boolean(
-              (shop.photo && shop.photo.pc && shop.photo.pc.l) ||
-              (shop.photo && shop.photo.mobile && shop.photo.mobile.l)
-            );
-            if (hasPhoto) {
-              score += 6;
+            if (signals.hasPhoto) {
+              score += 5;
               reasons.push("写真あり");
             }
 
-            const walkMin = walkMinutesFromAccess(shop.access);
-            if (walkMin !== null) {
-              if (walkMin <= 3) {
-                score += 8;
+            if (signals.walkMin !== null) {
+              if (signals.walkMin <= 3) {
+                score += 10;
                 reasons.push("駅近");
-              } else if (walkMin <= 7) {
-                score += 5;
-              } else if (walkMin <= 12) {
-                score += 2;
-              } else {
-                score -= 2;
-              }
-            }
-
-            const budgetAvg = parseBudgetAverage(shop);
-            if (budgetAvg !== null) {
-              if (budgetAvg <= 1200) {
+              } else if (signals.walkMin <= 7) {
                 score += 7;
-              } else if (budgetAvg <= 2200) {
+              } else if (signals.walkMin <= 12) {
                 score += 5;
-              } else if (budgetAvg <= 3500) {
+              } else {
+                score -= 2;
+              }
+            } else {
+              score += 2;
+            }
+
+            if (signals.budgetAvg !== null) {
+              if (signals.budgetAvg <= 1200) {
+                score += 9;
+              } else if (signals.budgetAvg <= 2200) {
+                score += 7;
+              } else if (signals.budgetAvg <= 3000) {
+                score += 5;
+              } else if (signals.budgetAvg <= 4500) {
                 score += 2;
               } else {
                 score -= 2;
               }
+            } else {
+              score += 2;
             }
 
-            if (shop.open) {
-              score += 2;
+            if (signals.wifiState === "yes") {
+              score += 6;
+              reasons.push("Wi-Fiあり");
+            } else if (signals.wifiState === "no") {
+              score -= 2;
             }
-            if (shop.budget && shop.budget.name) {
-              score += 2;
+
+            if (signals.outletState === "yes") {
+              score += 6;
+              reasons.push("コンセント情報あり");
+            } else if (signals.outletState === "no") {
+              score -= 1;
             }
+
+            score += Math.min(12, signals.infoPieces * 1.2);
             if (getShopCoordinates(shop)) {
-              score += 1.5;
+              score += 2;
             }
-
-            const infoDensity = normalizeText([
-              shop.catch,
-              shop.access,
-              shop.open
-            ].join(" ")).length;
-            score += Math.min(6, Math.floor(infoDensity / 30));
-
-            const tieBreak = hashUnit(shop.id || shop.name || index);
-            score += tieBreak;
 
             return {
               shop,
-              score: Math.max(1, Math.min(100, Math.round(score * 10) / 10)),
+              score: Math.round(clamp(score, 1, 100) * 10) / 10,
               reasons,
-              index
+              index,
+              signals
             };
           })
           .sort((a, b) => b.score - a.score || a.index - b.index);
@@ -1291,25 +1404,40 @@
 
       function cityFocusScore(shop, cityText, middleCode) {
         const tokens = toSearchTokens(cityText);
-        const text = normalizeLower([
-          shop.name,
-          shop.address,
-          shop.access,
-          shop.small_area && shop.small_area.name,
-          shop.middle_area && shop.middle_area.name
-        ].join(" "));
+        const nameText = normalizeLower(shop && shop.name);
+        const stationText = normalizeLower(shop && shop.station_name);
+        const addressText = normalizeLower(shop && shop.address);
+        const accessText = normalizeLower(shop && shop.access);
+        const smallAreaText = normalizeLower(shop && shop.small_area && shop.small_area.name);
+        const middleAreaText = normalizeLower(shop && shop.middle_area && shop.middle_area.name);
 
         let score = 0;
         tokens.forEach((token) => {
-          if (text.includes(token)) {
-            score += 2;
+          if (!token) {
+            return;
+          }
+          if (smallAreaText.includes(token)) {
+            score += 6;
+          }
+          if (middleAreaText.includes(token)) {
+            score += 5;
+          }
+          if (stationText.includes(token)) {
+            score += 5;
+          }
+          if (addressText.includes(token)) {
+            score += 4;
+          }
+          if (accessText.includes(token)) {
+            score += 4;
+          }
+          if (nameText.includes(token)) {
+            score += 3;
           }
         });
+
         if (middleCode && shop.middle_area && shop.middle_area.code === middleCode) {
-          score += 7;
-        }
-        if (middleCode && shop.small_area && normalizeLower(shop.small_area.name).includes(normalizeLower(cityText))) {
-          score += 2;
+          score += 8;
         }
         return score;
       }
@@ -1326,20 +1454,90 @@
           .sort((a, b) => b.overallScore - a.overallScore || b.score - a.score || a.index - b.index);
       }
 
-      function applyCityFocus(entries, cityText, middleCode) {
+      function distanceKm(coordA, coordB) {
+        if (!coordA || !coordB) {
+          return null;
+        }
+        const dLat = (coordA[0] - coordB[0]) * 111;
+        const dLng = (coordA[1] - coordB[1]) * 91;
+        return Math.sqrt(dLat * dLat + dLng * dLng);
+      }
+
+      function applyCityFocus(entries, cityText, middleCode, anchorLabel) {
         const normalizedCity = normalizeText(cityText);
-        if (!normalizedCity && !middleCode) {
+        const tokens = toSearchTokens(normalizedCity);
+        const hasCityText = tokens.length > 0;
+        const anchorCoords = anchorLabel ? [anchorLabel.lat, anchorLabel.lng] : null;
+
+        if (!hasCityText && !middleCode && !anchorCoords) {
           return entries;
         }
+
         return entries
           .map((entry) => {
             const focus = cityFocusScore(entry.shop, normalizedCity, middleCode);
+            const coords = getShopCoordinates(entry.shop);
+            const anchorDistance = distanceKm(coords, anchorCoords);
+            const middleExact = Boolean(middleCode && entry.shop.middle_area && entry.shop.middle_area.code === middleCode);
+            const textStrong = hasCityText && focus >= Math.max(6, tokens.length * 4);
+            const nearAnchor = Number.isFinite(anchorDistance) && anchorDistance <= 4.5;
+
+            let keep = false;
+            if (!hasCityText && middleCode) {
+              keep = middleExact;
+            } else if (hasCityText) {
+              keep = textStrong || middleExact;
+            }
+            if (anchorCoords) {
+              keep = keep || nearAnchor;
+              if (Number.isFinite(anchorDistance) && anchorDistance > 5.5 && !textStrong) {
+                keep = false;
+              }
+            }
+
+            if (!keep) {
+              return null;
+            }
+
             return Object.assign({}, entry, {
-              areaFocus: focus
+              areaFocus: focus,
+              anchorDistance
             });
           })
-          .filter((entry) => entry.areaFocus > 0)
-          .sort((a, b) => b.areaFocus - a.areaFocus || b.overallScore - a.overallScore || a.index - b.index);
+          .filter(Boolean);
+      }
+
+      function applyFacilityFilters(entries, filters) {
+        return entries.filter((entry) => {
+          const signals = entry.signals || {};
+          if (filters.wifi === "required" && signals.wifiState !== "yes") {
+            return false;
+          }
+          if (filters.outlet === "required" && signals.outletState !== "yes") {
+            return false;
+          }
+          return true;
+        });
+      }
+
+      function sortByRanking(entries) {
+        return entries.slice().sort((a, b) => {
+          if (b.overallScore !== a.overallScore) {
+            return b.overallScore - a.overallScore;
+          }
+          if ((b.areaFocus || 0) !== (a.areaFocus || 0)) {
+            return (b.areaFocus || 0) - (a.areaFocus || 0);
+          }
+          const aDistance = Number.isFinite(a.anchorDistance) ? a.anchorDistance : Number.POSITIVE_INFINITY;
+          const bDistance = Number.isFinite(b.anchorDistance) ? b.anchorDistance : Number.POSITIVE_INFINITY;
+          if (aDistance !== bDistance) {
+            return aDistance - bDistance;
+          }
+          if (b.score !== a.score) {
+            return b.score - a.score;
+          }
+          return a.index - b.index;
+        });
       }
 
       function starText(score) {
@@ -1375,57 +1573,160 @@
 
       function computeDetailMetrics(entry, moodText) {
         const shop = entry.shop;
-        const text = normalizeLower([
-          shop.name,
-          shop.catch,
-          shop.open,
-          shop.access,
-          shop.genre && shop.genre.name
-        ].join(" "));
         const moodWords = moodKeywordMap(moodText);
-        let moodHits = 0;
-        moodWords.forEach((word) => {
-          if (text.includes(normalizeLower(word))) {
-            moodHits += 1;
-          }
-        });
-        const budgetAvg = parseBudgetAverage(shop);
-        const walkMin = walkMinutesFromAccess(shop.access);
-        const base = Math.max(1.9, Math.min(4.8, entry.score / 18 + hashUnit(shop.id || shop.name) * 0.55 - 0.15));
+        const signals = entry.signals || deriveShopSignals(shop, moodWords, []);
+        const text = signals.searchableText;
+        const moodRatio = clamp(signals.moodHitRate, 0, 1);
+        const infoRatio = clamp(signals.infoPieces / 7, 0, 1);
+        const budgetAvg = signals.budgetAvg;
+        const walkMin = signals.walkMin;
 
         const metrics = [];
 
-        const mood = Math.min(5, base + (text.includes("おしゃれ") || text.includes("隠れ家") ? 0.4 : 0) + (moodHits > 0 ? Math.min(0.6, moodHits * 0.15) : 0));
-        metrics.push({ label: "店内の雰囲気", score: mood, reason: "店名や紹介文の雰囲気ワードがしっかり出ています。" });
+        const mood = clamp(
+          2.1 +
+            moodRatio * 1.4 +
+            (/(おしゃれ|隠れ家|レトロ|テラス|景色)/.test(text) ? 0.8 : 0) +
+            (signals.hasPhoto ? 0.3 : 0) +
+            infoRatio * 0.4,
+          1,
+          5
+        );
+        metrics.push({
+          label: "店内の雰囲気",
+          score: mood,
+          reason: moodRatio > 0.35
+            ? "紹介文に雰囲気ワードが多く、実際の空気感をつかみやすいです。"
+            : "写真と紹介文から、お店の雰囲気がイメージしやすいです。"
+        });
 
-        const quiet = Math.max(1, Math.min(5, base + (text.includes("落ち着") || text.includes("静か") ? 0.7 : 0) - (text.includes("貸切") ? 0.4 : 0)));
-        metrics.push({ label: "静かさ", score: quiet, reason: "ゆっくり過ごせそうな表現が見つかりました。" });
+        const quiet = clamp(
+          2.2 +
+            (/(落ち着|静か|ゆったり|隠れ家)/.test(text) ? 1.0 : 0) -
+            (/(貸切|宴会|団体|バー|深夜)/.test(text) ? 0.7 : 0),
+          1,
+          5
+        );
+        metrics.push({
+          label: "静かさ",
+          score: quiet,
+          reason: quiet >= 3.8
+            ? "落ち着いて過ごせるワードが多く、ゆっくり使いやすい印象です。"
+            : "時間帯や利用シーン次第で、にぎやかな雰囲気になる可能性があります。"
+        });
 
-        const work = Math.max(1, Math.min(5, base + (text.includes("wifi") || text.includes("電源") || text.includes("カウンター") ? 1.0 : -0.3)));
-        metrics.push({ label: "作業しやすさ", score: work, reason: "Wi-Fiや席まわりの情報がそろっていて安心です。" });
+        const work = clamp(
+          1.9 +
+            (signals.wifiState === "yes" ? 1.4 : signals.wifiState === "no" ? -0.8 : 0) +
+            (signals.outletState === "yes" ? 1.3 : signals.outletState === "no" ? -0.7 : 0) +
+            (/(カウンター|作業|勉強|pc)/.test(text) ? 0.5 : 0),
+          1,
+          5
+        );
+        let workReason = "席情報や設備情報から、作業用途との相性を評価しています。";
+        if (signals.wifiState === "yes" && signals.outletState === "yes") {
+          workReason = "Wi-Fiとコンセントの両方が確認でき、作業利用でも安心しやすいです。";
+        } else if (signals.wifiState === "yes" && signals.outletState !== "yes") {
+          workReason = "Wi-Fiは確認できています。コンセントは事前確認がおすすめです。";
+        } else if (signals.wifiState !== "yes" && signals.outletState === "yes") {
+          workReason = "コンセント情報はあります。通信環境は店舗確認がおすすめです。";
+        }
+        metrics.push({ label: "作業しやすさ", score: work, reason: workReason });
 
-        const date = Math.max(1, Math.min(5, base + (text.includes("デート") || text.includes("記念日") ? 0.8 : 0)));
-        metrics.push({ label: "デート向き", score: date, reason: "特別感のある使い方がしやすい内容です。" });
+        const date = clamp(
+          2.1 +
+            (/(デート|記念日|夜景|おしゃれ)/.test(text) ? 1.1 : 0) +
+            (signals.hasPhoto ? 0.3 : 0),
+          1,
+          5
+        );
+        metrics.push({
+          label: "デート向き",
+          score: date,
+          reason: date >= 3.8
+            ? "雰囲気づくりに使いやすい要素がそろっていて、特別な日にも合わせやすいです。"
+            : "カジュアル寄りの使い方が中心で、普段使いしやすいタイプです。"
+        });
 
-        let accessScore = base;
+        let accessScore = 2.3;
         if (walkMin !== null) {
-          accessScore += walkMin <= 3 ? 1 : walkMin <= 7 ? 0.6 : walkMin <= 12 ? 0.2 : -0.3;
+          accessScore += walkMin <= 3 ? 1.8 : walkMin <= 7 ? 1.2 : walkMin <= 12 ? 0.6 : 0.1;
+        } else {
+          accessScore += 0.4;
         }
-        metrics.push({ label: "アクセス", score: Math.max(1, Math.min(5, accessScore)), reason: walkMin !== null ? "駅から徒歩 " + walkMin + " 分で行きやすいです。" : "アクセスの説明があり、場所がイメージしやすいです。" });
+        if (normalizeText(shop.station_name)) {
+          accessScore += 0.4;
+        }
+        metrics.push({
+          label: "アクセス",
+          score: clamp(accessScore, 1, 5),
+          reason: walkMin !== null
+            ? "駅から徒歩 " + walkMin + " 分で、移動の負担が読みやすいです。"
+            : "最寄り駅や道順の情報があり、初めてでも向かいやすいです。"
+        });
 
-        let cost = base;
+        let cost = 2.4;
         if (budgetAvg !== null) {
-          cost += budgetAvg <= 1200 ? 0.9 : budgetAvg <= 2200 ? 0.5 : budgetAvg <= 3500 ? 0.1 : -0.3;
+          cost += budgetAvg <= 1200 ? 1.5 : budgetAvg <= 2200 ? 1.0 : budgetAvg <= 3200 ? 0.5 : budgetAvg <= 4500 ? 0.1 : -0.4;
+        } else {
+          cost += 0.2;
         }
-        metrics.push({ label: "コスパ", score: Math.max(1, Math.min(5, cost)), reason: "予算感がわかりやすく、使い方の想像がしやすいです。" });
+        if (/(ランチ|モーニング)/.test(text)) {
+          cost += 0.2;
+        }
+        metrics.push({
+          label: "コスパ",
+          score: clamp(cost, 1, 5),
+          reason: budgetAvg !== null
+            ? "予算帯（平均 " + Math.round(budgetAvg) + " 円）が明確で、使い方を決めやすいです。"
+            : "予算情報はあるものの、詳細は店舗ページで確認すると安心です。"
+        });
 
-        const photo = Math.max(1, Math.min(5, base + (shop.photo && shop.photo.pc && shop.photo.pc.l ? 0.8 : 0)));
-        metrics.push({ label: "写真映え", score: photo, reason: "写真と紹介文の雰囲気がそろっていて魅力が伝わります。" });
+        const photo = clamp(
+          2.2 + (signals.hasPhoto ? 1.4 : 0) + (normalizeText(shop.catch).length >= 16 ? 0.5 : 0) + infoRatio * 0.5,
+          1,
+          5
+        );
+        metrics.push({
+          label: "写真映え",
+          score: photo,
+          reason: signals.hasPhoto
+            ? "写真の情報量が多く、メニューや店内のイメージがつきやすいです。"
+            : "写真情報が少ないため、雰囲気は店舗ページで補足確認がおすすめです。"
+        });
 
-        const solo = Math.max(1, Math.min(5, base + (text.includes("一人") || text.includes("カウンター") ? 0.6 : 0)));
-        metrics.push({ label: "一人利用のしやすさ", score: solo, reason: "ひとりでも入りやすい情報が見つかりました。" });
+        const solo = clamp(
+          2.1 +
+            (/(一人|おひとり|カウンター|少人数)/.test(text) ? 1.1 : 0) -
+            (/(団体|貸切|宴会)/.test(text) ? 0.6 : 0),
+          1,
+          5
+        );
+        metrics.push({
+          label: "一人利用のしやすさ",
+          score: solo,
+          reason: solo >= 3.7
+            ? "一人利用を想像しやすい情報があり、気軽に入りやすいです。"
+            : "グループ利用の記載が多めなので、時間帯を選ぶと使いやすいです。"
+        });
 
-        const overall = metrics.reduce((sum, item) => sum + item.score, 0) / metrics.length;
+        const weighted = [
+          { label: "店内の雰囲気", weight: 1.2 },
+          { label: "静かさ", weight: 1.0 },
+          { label: "作業しやすさ", weight: 1.3 },
+          { label: "デート向き", weight: 0.8 },
+          { label: "アクセス", weight: 1.2 },
+          { label: "コスパ", weight: 1.1 },
+          { label: "写真映え", weight: 0.8 },
+          { label: "一人利用のしやすさ", weight: 0.9 }
+        ];
+
+        const weightedSum = weighted.reduce((sum, row) => {
+          const metric = metrics.find((item) => item.label === row.label);
+          return sum + (metric ? metric.score * row.weight : 0);
+        }, 0);
+        const weightTotal = weighted.reduce((sum, row) => sum + row.weight, 0);
+        const overall = weightTotal > 0 ? weightedSum / weightTotal : 0;
         return {
           overall,
           metrics
@@ -1503,6 +1804,8 @@
         keypoints.className = "detail-keypoints";
         keypoints.innerHTML = [
           "<div><strong>エリア:</strong> " + escapeHtml(areaSummary(shop)) + "</div>",
+          "<div><strong>Wi-Fi:</strong> " + escapeHtml(facilityStateLabel(entry.signals && entry.signals.wifiState)) + "</div>",
+          "<div><strong>コンセント:</strong> " + escapeHtml(facilityStateLabel(entry.signals && entry.signals.outletState)) + "</div>",
           "<div><strong>アクセス:</strong> " + escapeHtml(shortText(shop.access, 80)) + "</div>",
           "<div><strong>予算:</strong> " + escapeHtml(shortText(shop.budget && shop.budget.name, 60)) + "</div>",
           "<div><strong>営業時間:</strong> " + escapeHtml(shortText(shop.open, 90)) + "</div>"
@@ -1913,6 +2216,8 @@
         body.appendChild(name);
         body.appendChild(reasons);
         body.appendChild(createMetaLine("エリア:", areaSummary(shop)));
+        body.appendChild(createMetaLine("Wi-Fi:", facilityStateLabel(entry.signals && entry.signals.wifiState)));
+        body.appendChild(createMetaLine("コンセント:", facilityStateLabel(entry.signals && entry.signals.outletState)));
         body.appendChild(createMetaLine("アクセス:", shortText(shop.access, 34)));
         body.appendChild(createMetaLine("予算:", shortText(shop.budget && shop.budget.name, 24)));
         body.appendChild(createMetaLine("営業時間:", shortText(shop.open, 34)));
@@ -2054,6 +2359,8 @@
         const cityText = normalizeText(config.cityText !== undefined ? config.cityText : elements.cityInput.value);
         const moodText = normalizeText(config.moodText !== undefined ? config.moodText : elements.moodInput.value);
         const keywordText = normalizeText(elements.keywordInput.value);
+        const wifiFilter = elements.wifiSelect ? elements.wifiSelect.value : "any";
+        const outletFilter = elements.outletSelect ? elements.outletSelect.value : "any";
 
         let largeCode = matchCodeFromMap(largeAreaMap, prefectureText);
         const anchorLabel = cityLabel || findMajorLabelByName(cityText);
@@ -2097,42 +2404,28 @@
 
           const rankedEntries = buildRankingEntries(shops, mergedKeyword, moodText);
           const scoredEntries = attachDetailScores(rankedEntries, moodText);
-          const focusedEntries = applyCityFocus(scoredEntries, cityText, middleCode);
-
-          let finalEntries = normalizeText(cityText)
-            ? focusedEntries
-            : scoredEntries;
-
-          if (anchorLabel) {
-            const withDistance = focusedEntries.map((entry) => {
-              const coords = getShopCoordinates(entry.shop);
-              if (!coords) {
-                return Object.assign({}, entry, { anchorDistance: Number.POSITIVE_INFINITY });
-              }
-              const dLat = coords[0] - anchorLabel.lat;
-              const dLng = coords[1] - anchorLabel.lng;
-              const approxKm = Math.sqrt((dLat * 111) * (dLat * 111) + (dLng * 91) * (dLng * 91));
-              return Object.assign({}, entry, { anchorDistance: approxKm });
-            });
-
-            const tight = withDistance.filter((entry) => entry.anchorDistance <= 3.8);
-            const medium = withDistance.filter((entry) => entry.anchorDistance <= 6.2);
-            if (tight.length >= 6) {
-              finalEntries = tight.sort((a, b) => a.anchorDistance - b.anchorDistance || b.overallScore - a.overallScore);
-            } else if (medium.length > 0) {
-              finalEntries = medium.sort((a, b) => a.anchorDistance - b.anchorDistance || b.overallScore - a.overallScore);
-            }
-          }
+          const areaFilteredEntries = applyCityFocus(scoredEntries, cityText, middleCode, anchorLabel);
+          const facilityFilteredEntries = applyFacilityFilters(areaFilteredEntries, {
+            wifi: wifiFilter,
+            outlet: outletFilter
+          });
+          const finalEntries = sortByRanking(facilityFilteredEntries);
 
           if (finalEntries.length === 0) {
-            setStatus("入力エリアに一致する店舗が見つかりませんでした。別のエリア名で試してください。", "warn");
+            const hasFacilityFilter = wifiFilter === "required" || outletFilter === "required";
+            if (hasFacilityFilter) {
+              setStatus("指定した設備条件に一致する店舗が見つかりませんでした。条件をゆるめて再検索してください。", "warn");
+            } else {
+              setStatus("入力エリアに一致する店舗が見つかりませんでした。別のエリア名で試してください。", "warn");
+            }
             return;
           }
 
           renderResults(finalEntries, anchorLabel);
           const mappedCount = finalEntries.filter((entry) => Boolean(getShopCoordinates(entry.shop))).length;
+          const hasFacilityFilter = wifiFilter === "required" || outletFilter === "required";
           elements.rankingInfo.textContent =
-            "総合の星評価で順位化。地図ピン " +
+            "総合の星評価で順位化" + (hasFacilityFilter ? "（設備条件を厳密適用）" : "") + "。地図ピン " +
             Math.min(mappedCount, MAP_MARKER_LIMIT) + "/" + finalEntries.length + " 件（上位" + MAP_MARKER_LIMIT + "件まで表示）。";
           setStatus(finalEntries.length + "件の店舗が見つかりました。", "success");
         } catch (error) {
